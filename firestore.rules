@@ -1,0 +1,81 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // >>> PUT YOUR ADMIN GOOGLE EMAIL(S) HERE, lowercase. Must match ADMIN_EMAILS in firebase-config.js <<<
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.get('email_verified', false) == true
+        && request.auth.token.get('email', '').lower() in ['PUT_ADMIN_EMAIL@gmail.com'];
+    }
+    function signedIn() { return request.auth != null; }
+    function isHost()   { return request.auth != null && request.auth.token.firebase.sign_in_provider != 'anonymous'; }
+    function titleOk(t) { return t is string && t.size() > 0 && t.size() <= 60; }
+    function boothDoc(bid) { return get(/databases/$(database)/documents/booths/$(bid)); }
+    function tsOk(t)    { return t is number && t > request.time.toMillis() - 86400000 && t < request.time.toMillis() + 86400000; }
+
+    // ---- Booths: only signed-in Google hosts can create; only the owner can list / edit / delete
+    match /booths/{bid} {
+      allow get: if signedIn();                                            // needs the unguessable id
+      allow list: if signedIn() && (isAdmin() || resource.data.owner == request.auth.uid); // you can only list your own
+      allow create: if isHost()
+        && request.resource.data.keys().hasOnly(['owner','title','created','closed'])
+        && request.resource.data.keys().hasAll(['owner','title','created','closed'])
+        && request.resource.data.owner == request.auth.uid
+        && titleOk(request.resource.data.title)
+        && request.resource.data.closed == false
+        && request.resource.data.created is number;
+      allow update: if signedIn() && (isAdmin() || resource.data.owner == request.auth.uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['closed','title'])
+        && request.resource.data.closed is bool
+        && titleOk(request.resource.data.title);
+      allow delete: if signedIn() && (isAdmin() || resource.data.owner == request.auth.uid);
+
+      // ---- Strips on a booth's wall: guests (anonymous) may add; nobody edits; owner may remove
+      match /strips/{sid} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+          && boothDoc(bid).data.closed == false
+          && request.resource.data.keys().hasOnly(['img','name','color','ts','uid'])
+          && request.resource.data.keys().hasAll(['img','name','color','ts','uid'])
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.img is string && request.resource.data.img.size() < 300000
+          && request.resource.data.name is string && request.resource.data.name.size() <= 30
+          && request.resource.data.color is string && request.resource.data.color.size() <= 9
+          && tsOk(request.resource.data.ts);
+        allow update: if false;
+        allow delete: if signedIn() && (isAdmin() || boothDoc(bid).data.owner == request.auth.uid);
+      }
+    }
+
+    // ---- Private saved strips: only that user, nobody else, ever
+    match /users/{uid}/strips/{sid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow delete: if signedIn() && request.auth.uid == uid;
+      allow create: if isHost() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['img','name','color','ts','booth','boothTitle'])
+        && request.resource.data.keys().hasAll(['img','name','color','ts','booth','boothTitle'])
+        && request.resource.data.img is string && request.resource.data.img.size() < 300000
+        && request.resource.data.name is string && request.resource.data.name.size() <= 30
+        && request.resource.data.color is string && request.resource.data.color.size() <= 9
+        && request.resource.data.booth is string && request.resource.data.booth.size() == 20
+        && request.resource.data.boothTitle is string && request.resource.data.boothTitle.size() <= 60
+        && tsOk(request.resource.data.ts);
+      allow update: if false;
+    }
+
+    // ---- Host profiles (name + email). Only the admin and that host can read them; guests never can
+    match /owners/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create, update: if isHost() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name','email'])
+        && request.resource.data.keys().hasAll(['name','email'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 60
+        && request.resource.data.email == request.auth.token.get('email', '');
+      allow delete: if false;
+    }
+
+    // everything else is locked
+    match /{document=**} { allow read, write: if false; }
+  }
+}
